@@ -1,0 +1,558 @@
+version: "3.9"
+
+################################
+# Networks
+################################
+networks:
+  discovery-network:
+    driver: bridge
+  db-network:
+    driver: bridge
+  cache-network:
+    driver: bridge
+  kafka-network:
+    driver: bridge
+  gateway-network:
+    driver: bridge
+  monitoring-network:
+    driver: bridge
+
+################################
+# Volumes
+################################
+volumes:
+  pgdata:
+  consul_data:
+  redis_data:
+  prometheus_data:
+  grafana_data:
+  elasticsearch_data:
+  zookeeper_data:
+  kafka_data:
+  minio_data:
+
+################################
+# Services
+################################
+services:
+  # -----------------------
+  # Infrastructure - Databases
+  # -----------------------
+  postgres:
+    image: postgres:16
+    container_name: postgres
+    environment:
+      POSTGRES_USER: appuser
+      POSTGRES_PASSWORD: apppass
+      POSTGRES_DB: appdb
+      # Create multiple databases
+      POSTGRES_MULTIPLE_DATABASES: appdb,unleash
+    networks:
+      - db-network
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # Script to create multiple databases
+      - ./scripts/create-multiple-postgresql-databases.sh:/docker-entrypoint-initdb.d/create-multiple-postgresql-databases.sh
+    ports:
+      - "5432:5432"  # Expose for local dev tools
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U appuser"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    command: redis-server --appendonly yes --requirepass redispass
+    networks:
+      - cache-network
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "--raw", "incr", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # -----------------------
+  # Message Queue
+  # -----------------------
+  zookeeper:
+    image: zookeeper:latest
+    container_name: zookeeper
+    environment:
+      - ALLOW_ANONYMOUS_LOGIN=yes
+    networks:
+      - kafka-network
+    volumes:
+      - zookeeper_data:/zookeeper
+    restart: unless-stopped
+
+  kafka:
+    image: apache/kafka:latest
+    container_name: kafka
+    environment:
+      - KAFKA_BROKER_ID=1
+      - KAFKA_CFG_ZOOKEEPER_CONNECT=zookeeper:2181
+      - ALLOW_PLAINTEXT_LISTENER=yes
+      - KAFKA_CFG_LISTENERS=PLAINTEXT://:9092
+      - KAFKA_CFG_ADVERTISED_LISTENERS=PLAINTEXT://kafka:9092
+      - KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE=true
+    depends_on:
+      - zookeeper
+    networks:
+      - kafka-network
+    ports:
+      - "9092:9092"
+    volumes:
+      - kafka_data:/bitnami/kafka
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-topics.sh --bootstrap-server localhost:9092 --list"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+
+  # Kafka UI for monitoring
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: kafka-ui
+    environment:
+      - KAFKA_CLUSTERS_0_NAME=local
+      - KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS=kafka:9092
+      - KAFKA_CLUSTERS_0_ZOOKEEPER=zookeeper:2181
+    depends_on:
+      - kafka
+      - zookeeper
+    networks:
+      - kafka-network
+    ports:
+      - "9090:8080"
+    restart: unless-stopped
+
+  # -----------------------
+  # Service Discovery
+  # -----------------------
+  consul:
+    image: hashicorp/consul:1.17
+    container_name: consul
+    command: agent -dev -client=0.0.0.0 -ui
+    ports:
+      - "8500:8500"   # HTTP API & UI
+      - "8600:8600/udp" # DNS
+    volumes:
+      - consul_data:/consul/data
+    networks:
+      - discovery-network
+    healthcheck:
+      test: ["CMD", "consul", "info"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # -----------------------
+  # Feature Flags
+  # -----------------------
+  unleash:
+    image: unleashorg/unleash-server:latest
+    container_name: unleash-server
+    ports:
+      - "4242:4242"
+    environment:
+      DATABASE_URL: "postgres://appuser:apppass@postgres:5432/unleash"
+      DATABASE_SSL: "false"
+      AUTH_TYPE: "open-source"
+      LOG_LEVEL: "info"
+      UNLEASH_URL: "http://localhost:4242"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - db-network          # ✅ Added - needs to connect to postgres
+      - discovery-network   # ✅ Added - for service discovery
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:4242/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # -----------------------
+  # Monitoring & Observability
+  # -----------------------
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/usr/share/prometheus/console_libraries'
+      - '--web.console.templates=/usr/share/prometheus/consoles'
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml
+      - prometheus_data:/prometheus
+    networks:
+      - monitoring-network
+      - discovery-network
+    ports:
+      - "9091:9090"
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: grafana
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_USERS_ALLOW_SIGN_UP=false
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning
+    depends_on:
+      - prometheus
+    networks:
+      - monitoring-network
+    ports:
+      - "3000:3000"
+    restart: unless-stopped
+
+  # -----------------------
+  # Logging (ELK Stack)
+  # -----------------------
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+    container_name: elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    networks:
+      - monitoring-network
+    ports:
+      - "9200:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.11.0
+    container_name: logstash
+    volumes:
+      - ./monitoring/logstash/logstash.conf:/usr/share/logstash/pipeline/logstash.conf
+    depends_on:
+      - elasticsearch
+    networks:
+      - monitoring-network
+    ports:
+      - "5044:5044"  # Beats input
+      - "9600:9600"  # Logstash monitoring
+    restart: unless-stopped
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.11.0
+    container_name: kibana
+    environment:
+      - ELASTICSEARCH_HOSTS=http://elasticsearch:9200
+    depends_on:
+      - elasticsearch
+    networks:
+      - monitoring-network
+    ports:
+      - "5601:5601"
+    restart: unless-stopped
+
+  # -----------------------
+  # API Gateway
+  # -----------------------
+  gateway-service:
+    build:
+      context: ./gateway-service
+      dockerfile: Dockerfile
+    container_name: gateway-service
+    ports:
+      - "8000:8000"
+    environment:
+      - CONSUL_HOST=consul
+      - REDIS_HOST=redis
+      - REDIS_PASSWORD=redispass
+      - UNLEASH_URL=http://unleash:4242/api
+      - LOG_LEVEL=info
+    depends_on:
+      consul:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - discovery-network
+      - gateway-network
+      - cache-network
+      - monitoring-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # -----------------------
+  # Core Services
+  # -----------------------
+  auth-service:
+    build:
+      context: ./auth-service
+      dockerfile: Dockerfile
+    container_name: auth-service
+    ports:
+      - "8001:8000"
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://appuser:apppass@postgres:5432/appdb
+      - REDIS_HOST=redis
+      - REDIS_PASSWORD=redispass
+      - KAFKA_BROKER=kafka:9092
+      - CONSUL_HOST=consul
+      - UNLEASH_URL=http://unleash:4242/api
+      - SERVICE_NAME=auth-service
+      - LOG_LEVEL=info
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+    networks:
+      - db-network
+      - cache-network
+      - kafka-network
+      - discovery-network
+      - monitoring-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  user-service:
+    build:
+      context: ./user-service
+      dockerfile: Dockerfile
+    container_name: user-service
+    ports:
+      - "8002:8000"
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://appuser:apppass@postgres:5432/appdb
+      - KAFKA_BROKER=kafka:9092
+      - CONSUL_HOST=consul
+      - UNLEASH_URL=http://unleash:4242/api
+      - SERVICE_NAME=user-service
+      - LOG_LEVEL=info
+    depends_on:
+      postgres:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+    networks:
+      - db-network
+      - kafka-network
+      - discovery-network
+      - monitoring-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  group-service:
+    build:
+      context: ./group-service
+      dockerfile: Dockerfile
+    container_name: group-service
+    ports:
+      - "8003:8000"
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://appuser:apppass@postgres:5432/appdb
+      - KAFKA_BROKER=kafka:9092
+      - CONSUL_HOST=consul
+      - UNLEASH_URL=http://unleash:4242/api
+      - SERVICE_NAME=group-service
+      - LOG_LEVEL=info
+    depends_on:
+      postgres:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+    networks:
+      - db-network        # ✅ Fixed typo from db_network_placeholder
+      - kafka-network
+      - discovery-network
+      - monitoring-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  role-service:
+    build:
+      context: ./role-service
+      dockerfile: Dockerfile
+    container_name: role-service
+    ports:
+      - "8004:8000"
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://appuser:apppass@postgres:5432/appdb
+      - CONSUL_HOST=consul
+      - UNLEASH_URL=http://unleash:4242/api
+      - SERVICE_NAME=role-service
+      - LOG_LEVEL=info
+    depends_on:
+      postgres:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+    networks:
+      - db-network
+      - discovery-network
+      - monitoring-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  notification-service:
+    build:
+      context: ./notification-service
+      dockerfile: Dockerfile
+    container_name: notification-service
+    ports:
+      - "8005:8000"
+    environment:
+      - KAFKA_BROKER=kafka:9092
+      - CONSUL_HOST=consul
+      - UNLEASH_URL=http://unleash:4242/api
+      - SERVICE_NAME=notification-service
+      - LOG_LEVEL=info
+      - SMTP_HOST=${SMTP_HOST:-smtp.gmail.com}
+      - SMTP_PORT=${SMTP_PORT:-587}
+      - SMTP_USER=${SMTP_USER}
+      - SMTP_PASSWORD=${SMTP_PASSWORD}
+    depends_on:
+      consul:
+        condition: service_healthy
+    networks:
+      - kafka-network
+      - discovery-network
+      - monitoring-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # -----------------------
+  # Additional Services (Recommended)
+  # -----------------------
+  
+  # API Rate Limiting Service
+  rate-limiter-service:
+    build:
+      context: ./rate-limiter-service
+      dockerfile: Dockerfile
+    container_name: rate-limiter-service
+    ports:
+      - "8006:8000"
+    environment:
+      - REDIS_HOST=redis
+      - REDIS_PASSWORD=redispass
+      - CONSUL_HOST=consul
+      - SERVICE_NAME=rate-limiter-service
+    depends_on:
+      redis:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+    networks:
+      - cache-network
+      - discovery-network
+      - monitoring-network
+    restart: unless-stopped
+
+  # Audit/Event Logging Service
+  audit-service:
+    build:
+      context: ./audit-service
+      dockerfile: Dockerfile
+    container_name: audit-service
+    ports:
+      - "8007:8000"
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://appuser:apppass@postgres:5432/appdb
+      - KAFKA_BROKER=kafka:9092
+      - CONSUL_HOST=consul
+      - SERVICE_NAME=audit-service
+    depends_on:
+      postgres:
+        condition: service_healthy
+      consul:
+        condition: service_healthy
+    networks:
+      - db-network
+      - kafka-network
+      - discovery-network
+      - monitoring-network
+    restart: unless-stopped
+
+  # File/Media Storage Service (MinIO - S3 compatible)
+  minio:
+    image: minio/minio:latest
+    container_name: minio
+    command: server /data --console-address ":9001"
+    environment:
+      - MINIO_ROOT_USER=minioadmin
+      - MINIO_ROOT_PASSWORD=minioadmin123
+    volumes:
+      - minio_data:/data
+    networks:
+      - discovery-network
+    ports:
+      - "9000:9000"  # API
+      - "9001:9001"  # Console
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    restart: unless-stopped
+
+  # Schema Registry for Kafka (for event versioning)
+  schema-registry:
+    image: confluentinc/cp-schema-registry:latest
+    container_name: schema-registry
+    depends_on:
+      - kafka
+    environment:
+      - SCHEMA_REGISTRY_HOST_NAME=schema-registry
+      - SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS=kafka:9092
+      - SCHEMA_REGISTRY_LISTENERS=http://0.0.0.0:8081
+    networks:
+      - kafka-network
+    ports:
+      - "8081:8081"
+    restart: unless-stopped
